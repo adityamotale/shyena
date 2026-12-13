@@ -2,6 +2,14 @@
 
 All notable user-facing changes to Shyena are documented in this file;
 
+## [0.0.103] - 2026-12-13
+
+### Changed
+- Moved Windows global hotkey initialization onto a dedicated thread before GPUI application startup;
+- Registered the global shortcut and ran an independent Win32 message loop on the hotkey thread;
+- Buffered early hotkey events in the async channel until the GPUI event pump is ready;
+- Preserved the existing non-Windows global hotkey initialization path;
+
 ## [0.0.102] - 2026-11-20
 
 ### Added
