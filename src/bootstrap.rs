@@ -164,17 +164,17 @@ pub(crate) fn spawn_windows_hotkey_thread(tx: Sender<()>, start: Instant) -> Win
             // Ensure the thread message queue is created before logging readiness.
             // SAFETY: `msg` is a valid out-pointer.
             unsafe {
-                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                let _ = PeekMessageW(&raw mut msg, None, 0, 0, PM_NOREMOVE);
             }
             log_timing(start, "Win32 message loop ready");
 
             // SAFETY: `msg` is a valid out-pointer; `None` hwnd retrieves all messages
             // for the current thread. Loop exits on `WM_QUIT` (0) or error (-1).
-            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+            while unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.0 > 0 {
                 // SAFETY: `msg` was populated by `GetMessageW`.
                 unsafe {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                    let _ = TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
                 }
             }
         })
