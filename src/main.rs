@@ -30,15 +30,33 @@ use config::ConfigStore;
 use dispatch::PsOutcome;
 use effects::SystemEffects;
 use gpui::{App, Application};
-use std::{borrow::Cow, cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// One-line cap for every error rendered in the 62 px panel.
 pub(crate) const ERROR_LINE_MAX_CHARS: usize = 120;
 
 fn main() {
-    let app = Application::new();
+    let start = Instant::now();
+    bootstrap::log_timing(start, "Process entry");
 
-    app.run(|cx: &mut App| {
+    let (hotkey_tx, hotkey_rx): (Sender<()>, Receiver<()>) = async_channel::unbounded();
+
+    #[cfg(target_os = "windows")]
+    let hotkey_guard = bootstrap::spawn_windows_hotkey_thread(hotkey_tx, start);
+
+    let app = Application::new();
+    bootstrap::log_timing(start, "Application::new() completed");
+
+    app.run(move |cx: &mut App| {
+        #[cfg(not(target_os = "windows"))]
+        let hotkey_guard = bootstrap::setup_global_hotkey(hotkey_tx, start);
+
         cx.text_system()
             .add_fonts(vec![Cow::Borrowed(include_bytes!(
                 "../assets/fonts/GeistMonoNerdFontMono-Regular.otf"
@@ -55,7 +73,6 @@ fn main() {
         // open so the hotkey listener and async error delivery survive dismissal.
         let _anchor = ui::open_anchor_window(cx);
 
-        let (hotkey_tx, hotkey_rx): (Sender<()>, Receiver<()>) = async_channel::unbounded();
         let (ps_outcome_tx, ps_outcome_rx): (Sender<PsOutcome>, Receiver<PsOutcome>) =
             async_channel::unbounded();
 
@@ -75,7 +92,6 @@ fn main() {
         );
 
         bootstrap::spawn_outcome_pump(cx, ps_outcome_rx, &context);
-        let manager = bootstrap::setup_global_hotkey(hotkey_tx);
-        bootstrap::spawn_hotkey_pump(cx, hotkey_rx, &context, manager);
+        bootstrap::spawn_hotkey_pump(cx, hotkey_rx, &context, hotkey_guard, start);
     });
 }

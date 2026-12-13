@@ -4,7 +4,13 @@
 //! marshalled onto GPUI's UI thread through `cx.update`; the shared context is
 //! cloned per event so a slow UI update cannot block the next message.
 
-use std::{cell::RefCell, rc::Rc, thread, time::Duration};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
 
 use async_channel::{Receiver, Sender};
 use global_hotkey::{
@@ -26,10 +32,28 @@ pub(crate) struct LauncherContext {
     pub(crate) effects: Effects,
 }
 
-/// Registers the launcher toggle hotkey and forwards presses to the UI channel from
-/// a dedicated thread. Release builds register Alt+Backquote; debug builds register
-/// Alt+Shift+Backquote so development builds do not clash with installed releases.
-pub(crate) fn setup_global_hotkey(tx: Sender<()>) -> GlobalHotKeyManager {
+static FIRST_EVENT_LOGGED: AtomicBool = AtomicBool::new(false);
+static FIRST_UI_LOGGED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn log_timing(start: Instant, label: &str) {
+    use std::io::Write;
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let line = format!("[+{elapsed_ms:8.2} ms] {label}\n");
+    eprint!("{line}");
+    let log_path = std::env::temp_dir().join("shyena-timing.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Registers the launcher toggle hotkey and forwards presses to the UI channel.
+/// Release builds register Alt+Backquote; debug builds register Alt+Shift+Backquote
+/// so development builds do not clash with installed releases.
+fn register_and_forward(tx: Sender<()>, start: Instant) -> GlobalHotKeyManager {
     let manager = GlobalHotKeyManager::new().expect("Failed to initialize GlobalHotKeyManager");
 
     #[cfg(debug_assertions)]
@@ -71,16 +95,98 @@ pub(crate) fn setup_global_hotkey(tx: Sender<()>) -> GlobalHotKeyManager {
         panic!("Failed to register {label} global hotkey");
     }
 
+    log_timing(start, &format!("Global hotkey registered ({label})"));
+
     let event_receiver = GlobalHotKeyEvent::receiver().clone();
     thread::spawn(move || {
         while let Ok(event) = event_receiver.recv() {
             if event.id == hotkey_id && event.state == HotKeyState::Pressed {
+                if !FIRST_EVENT_LOGGED.swap(true, Ordering::Relaxed) {
+                    log_timing(start, "First hotkey event received");
+                }
                 let _ = tx.send_blocking(());
             }
         }
     });
 
     manager
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn setup_global_hotkey(tx: Sender<()>, start: Instant) -> GlobalHotKeyManager {
+    register_and_forward(tx, start)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) struct WindowsHotkeyGuard {
+    thread_id: u32,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsHotkeyGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+
+        // SAFETY: `self.thread_id` is a valid Win32 thread ID for the hotkey thread.
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Spawns a dedicated Windows thread that owns `GlobalHotKeyManager`, registers the
+/// global hotkey, and runs a Win32 message loop so `WM_HOTKEY` is processed
+/// independently of GPUI startup.
+#[cfg(target_os = "windows")]
+pub(crate) fn spawn_windows_hotkey_thread(tx: Sender<()>, start: Instant) -> WindowsHotkeyGuard {
+    let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+
+    let join_handle = thread::Builder::new()
+        .name("shyena-hotkey".to_string())
+        .spawn(move || {
+            use windows::Win32::System::Threading::GetCurrentThreadId;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, TranslateMessage,
+            };
+
+            // SAFETY: `GetCurrentThreadId` has no preconditions.
+            let thread_id = unsafe { GetCurrentThreadId() };
+            let _ = tid_tx.send(thread_id);
+
+            let _manager = register_and_forward(tx, start);
+
+            let mut msg = MSG::default();
+            // Ensure the thread message queue is created before logging readiness.
+            // SAFETY: `msg` is a valid out-pointer.
+            unsafe {
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            }
+            log_timing(start, "Win32 message loop ready");
+
+            // SAFETY: `msg` is a valid out-pointer; `None` hwnd retrieves all messages
+            // for the current thread. Loop exits on `WM_QUIT` (0) or error (-1).
+            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                // SAFETY: `msg` was populated by `GetMessageW`.
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        })
+        .expect("Failed to spawn Windows hotkey thread");
+
+    log_timing(start, "Hotkey thread spawned");
+    let thread_id = tid_rx.recv().expect("Hotkey thread failed to report TID");
+
+    WindowsHotkeyGuard {
+        thread_id,
+        join_handle: Some(join_handle),
+    }
 }
 
 /// Surfaces asynchronous PowerShell outcomes (output or error) in the launcher itself.
@@ -150,6 +256,7 @@ pub(crate) fn spawn_hotkey_pump<K: 'static>(
     rx: Receiver<()>,
     ctx: &LauncherContext,
     keep_alive: K,
+    start: Instant,
 ) {
     let active = ctx.active_window.clone();
     let ps_outcome_tx = ctx.ps_outcome_tx.clone();
@@ -158,6 +265,7 @@ pub(crate) fn spawn_hotkey_pump<K: 'static>(
 
     cx.spawn(async move |cx| {
         let _keep_alive = keep_alive;
+        log_timing(start, "GPUI event pump started");
         while let Ok(()) = rx.recv().await {
             let active = active.clone();
             let ps_outcome_tx = ps_outcome_tx.clone();
@@ -165,6 +273,9 @@ pub(crate) fn spawn_hotkey_pump<K: 'static>(
             let effects = effects.clone();
             let _ = cx.update(move |cx| {
                 ui::toggle_search_window(cx, &active, &ps_outcome_tx, &store, &effects);
+                if !FIRST_UI_LOGGED.swap(true, Ordering::Relaxed) {
+                    log_timing(start, "Corresponding UI action executed");
+                }
             });
         }
     })
@@ -201,7 +312,7 @@ mod tests {
             effects: effects.clone(),
         };
         cx.update(|app| {
-            spawn_hotkey_pump(app, hotkey_rx, &ctx, ());
+            spawn_hotkey_pump(app, hotkey_rx, &ctx, (), Instant::now());
             spawn_outcome_pump(app, ps_rx, &ctx);
         });
         PumpHarness {
